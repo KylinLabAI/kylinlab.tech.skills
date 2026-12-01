@@ -97,6 +97,23 @@ TARGETS: tuple[CleanupTarget, ...] = (
         mode="appsupport-logs-cache",
     ),
     CleanupTarget(
+        "macos-updater-caches",
+        "macos",
+        "safe",
+        (
+            "~/Library/Caches/electron",
+            "~/Library/Caches/electron-builder",
+            "~/Library/Caches/*-updater",
+            "~/Library/Caches/*Updater",
+            "~/Library/Caches/*.ShipIt",
+        ),
+        "App updater / packaging download-staging caches (Electron, Squirrel "
+        "ShipIt, *-updater). Pure download staging that self-heals on the next "
+        "update check; children older than the age threshold are removed so an "
+        "in-flight update is never interrupted.",
+        mode="old-children",
+    ),
+    CleanupTarget(
         "macos-xcode-derived-data",
         "macos",
         "developer",
@@ -116,6 +133,25 @@ TARGETS: tuple[CleanupTarget, ...] = (
         "developer",
         ("~/Library/Developer/Xcode/Archives",),
         "Old Xcode app archives. Deleting removes the ability to re-upload that build; only clean archives past the age threshold.",
+    ),
+    CleanupTarget(
+        "macos-dev-wipe-caches",
+        "macos",
+        "developer",
+        (
+            "~/.gradle/caches",
+            "~/go/pkg/mod/cache",
+            "~/.cargo/registry/cache",
+            "~/.cargo/registry/src",
+            "~/Library/Caches/go-build",
+            "~/.cache/go-build",
+        ),
+        "Wipe-and-rebuild dependency/build caches (Gradle modules, Go module "
+        "and build caches, Cargo registry). Removed wholesale — no age "
+        "threshold — because the cache store itself regenerates on the next "
+        "build; only the re-download/rebuild cost is paid. Never touches "
+        "~/.cargo/bin or installed toolchains.",
+        mode="wipe",
     ),
     CleanupTarget(
         "macos-package-caches",

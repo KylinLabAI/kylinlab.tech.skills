@@ -44,6 +44,44 @@ stale job is: `launchctl bootout` (user) or `sudo launchctl bootout system`
 leave a persistent block, and finally remove the file. See Apple's `launchctl`
 verbs (`list`, `print`, `bootout`, `bootstrap`, `kickstart`, `enable`/`disable`).
 
+## Hidden Usage Reconciliation (df vs du, Report Only)
+
+`df` often reports more used space than the sum of every `du` you can run —
+the difference lives in hidden sinks. The audit's "Hidden usage" section
+reports each of them and the manual command needed:
+
+- **APFS local Time Machine snapshots** — deleted files stay allocated until
+  the snapshot is gone. List with `tmutil listlocalsnapshots /System/Volumes/Data`;
+  delete with `tmutil deletelocalsnapshots <date>` (see the Time Machine
+  section below).
+- **Spotlight index** — `.Spotlight-V100` is readable only with Full Disk
+  Access / sudo: `sudo du -sh /System/Volumes/Data/.Spotlight-V100`. A bloated
+  or corrupt index is rebuilt with
+  `sudo mdutil -Eai off <volume> && sudo mdutil -Eai on <volume>`.
+- **Purgeable space** — macOS frees it on demand instead of showing it as
+  df-available; `diskutil info /System/Volumes/Data` does not always surface
+  the field, so treat the audit row as informational and check
+  System Settings > General > Storage for the macOS-side view.
+- **Open deleted files** — a running process keeps blocks allocated after its
+  file is deleted: `lsof -K0 +L1 | awk '$7 > 100000000'`; restart the holder.
+- **TCC-protected directories** (Mail, Messages, some Containers) are invisible
+  to non-root `du` and account for part of the gap — measure them from a
+  terminal with Full Disk Access, never with `sudo rm`.
+
+When reconciling by hand, walk the tree top-down (`du -xsh /Users/*`,
+`/Applications`, `/Library`, the home dot-directories) and attribute the
+remaining gap to the sinks above. Also note that APFS reclaims deleted space
+asynchronously: after a large deletion, `du` shows the change immediately while
+`df` can lag by many GB for minutes to hours.
+
+The audit also lists **large stale home dot-directories** as orphan
+*candidates* (≥ 100 MB, nothing touched within depth 3 for 90+ days, no fuzzy
+match against installed app names or PATH commands). Non-bundle-id data
+folders of uninstalled apps (e.g. an AI IDE's `~/.lingma` or `~/.marscode`)
+surface here. CLI-installed tools have no app bundle, so also run
+`which <name>` before trusting the flag. They are review items only — confirm
+the owning app, editor extension, or CLI tool is really gone before removing.
+
 ## Stale launchd / System Entries (Report Only)
 
 The audit surfaces these; the helper does **not** delete them. Resolve them
@@ -96,6 +134,11 @@ These are scanned by the bundled helper under the `safe` profile. The helper is
   untouched.
 - `~/Library/Logs` — per-user logs. Only entries **older than 7 days** are
   removed; recent logs are always kept (the helper never does `rm -rf ~/Library/Logs/*`).
+- **Updater caches** — `~/Library/Caches/*-updater`, `electron`,
+  `electron-builder`, and `*.ShipIt` are download-staging areas for app
+  updaters (Squirrel/Electron). They self-heal on the next update check, so
+  children older than the age threshold are removed (`old-children` mode — an
+  in-flight update is never interrupted).
 - `~/Library/Application Support/CrashReporter` — crash reports (age-limited).
 - `~/Library/DiagnosticReports` — diagnostic reports (age-limited).
 - `$TMPDIR` — current user's temporary directory (age-limited).
@@ -194,6 +237,23 @@ Scanned under the `developer` profile (`--include-developer`). Expect first buil
 - `~/Library/Developer/Xcode/Archives` — app archives. Deleting an archive removes the ability to re-upload that build; only clean archives older than the age threshold and confirm the user no longer needs them.
 - `~/Library/Developer/CoreSimulator/Caches` — iOS simulator caches.
 - `~/Library/Developer/CoreSimulator/Logs` — simulator logs.
+
+### Wipe-and-rebuild dependency caches (developer profile)
+
+The helper also ships an opt-in **wipe** target for dependency/build cache
+stores whose contents regenerate on the next build — removed wholesale, no age
+threshold, because age means nothing for a cache store:
+
+- `~/.gradle/caches` — Gradle dependency/module caches (often 5–15 GB).
+- `~/go/pkg/mod/cache` — Go module download cache.
+- `~/.cargo/registry/cache` and `~/.cargo/registry/src` — Cargo crate caches.
+- `~/Library/Caches/go-build`, `~/.cache/go-build` — Go compilation caches
+  (equivalent to `go clean -cache`).
+
+The next build re-downloads/recompiles everything, so confirm before applying.
+Never wipe `~/.cargo/bin` (installed tools) or `~/.rustup/toolchains` (see the
+multi-version notes below), and never touch
+`~/Library/Developer/CoreSimulator/Devices`.
 
 Community experience (mac-cleanup, cleanup, clean_my_mac projects) consistently finds Xcode artifacts to be the single largest reclaimable category for developers — commonly 10–90 GB.
 

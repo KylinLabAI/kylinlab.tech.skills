@@ -17,7 +17,13 @@ bulk-remove by itself:
   bundle-id name belongs to an app that is no longer installed;
 - developer tool caches: discovered structurally (not a frozen tool list) and
   analysed for **multi-version** directories, flagging which versions are
-  stale (all-but-latest per group) as reclamation candidates (report only).
+  stale (all-but-latest per group) as reclamation candidates (report only);
+- **hidden usage reconciliation**: APFS local snapshots, purgeable space,
+  Spotlight indexing status, and open-deleted files — the "book value" sinks
+  that make ``df`` and ``du`` disagree (report only);
+- large **dot-directory orphan candidates** in the home folder (e.g. data of
+  an uninstalled AI IDE whose folder name is not a bundle id): reported as
+  review items only, never removed.
 
 The orphan-folder findings mirror what ``storage_cleanup.py`` can later remove
 with the app-aware ``orphan-folders`` / ``orphan-caches`` scans, so this script
@@ -31,12 +37,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 
 from app_probe import _installed_app_index, is_app_installed, looks_like_bundle_id
-from cleanup_common import dir_size_no_follow, human_size
+from cleanup_common import UPDATER_OWNED_SUFFIXES, dir_size_no_follow, human_size
 
 # --- paths -----------------------------------------------------------------
 
@@ -121,6 +129,18 @@ DEV_CACHE_ANALYZE_NAMES = (
 # Stop walking a cache root deeper than this to bound runtime.
 DEV_CACHE_MAX_DEPTH = 4
 
+# A dot-directory in the home folder must be at least this large to be reported
+# as an orphan *candidate* (small dot-dirs are noise).
+DOTDIR_ORPHAN_MIN_BYTES = 100 * 1024 * 1024  # 100 MB
+
+# A dot-directory counts as a stale orphan candidate only if nothing inside it
+# (up to this depth) has been modified within the last N days.
+DOTDIR_ORPHAN_STALE_DAYS = 90
+DOTDIR_ORPHAN_MAX_MTIME_DEPTH = 2
+
+# Data volume whose "used" book value is reconciled against hidden sinks.
+DATA_VOLUME = "/System/Volumes/Data"
+
 
 @dataclass
 class AuditReport:
@@ -132,6 +152,8 @@ class AuditReport:
     disabled_orphans: list[str] = field(default_factory=list)
     orphan_folders: list[dict] = field(default_factory=list)
     dev_caches: list[dict] = field(default_factory=list)
+    hidden_usage: list[dict] = field(default_factory=list)
+    dotdir_orphans: list[dict] = field(default_factory=list)
 
 
 # --- helpers ---------------------------------------------------------------
@@ -314,6 +336,11 @@ def check_orphan_folders() -> list[dict]:
             child = os.path.join(base, name)
             if not os.path.isdir(child) or name.startswith("."):
                 continue
+            if name.lower().endswith(UPDATER_OWNED_SUFFIXES):
+                # Updater staging of a still-installed app fails the bundle-id
+                # probe below (e.g. `com.github.Electron.ShipIt`); owned by the
+                # dedicated updater-cache target, never an orphan here.
+                continue
             # strip known suffixes so e.g. "com.apple.Safari.savedState" matches
             token = name
             for suffix in (".savedState", ".binarycookies"):
@@ -383,6 +410,219 @@ def check_dev_cache_sizes() -> list[dict]:
         )
     caches.sort(key=lambda x: x["bytes"], reverse=True)
     return caches[:25]
+
+
+def check_hidden_usage() -> list[dict]:
+    """Reconcile the df 'book value' against known hidden disk sinks.
+
+    Reports the data volume's used/free space, APFS local Time Machine
+    snapshots (deleted files stay allocated under a snapshot), purgeable
+    space, Spotlight indexing status, and large open-deleted files held by
+    running processes. Each finding is report-only; the ``note`` field carries
+    the manual command where the check itself needs sudo (e.g. the Spotlight
+    index under ``.Spotlight-V100``).
+    """
+    findings: list[dict] = []
+
+    # Volume book value.
+    out = _run(["df", "-k", DATA_VOLUME])
+    if out:
+        parts = out.strip().splitlines()[-1].split()
+        if len(parts) >= 4:
+            used, avail = int(parts[2]) * 1024, int(parts[3]) * 1024
+            findings.append(
+                {
+                    "name": f"volume used/free ({DATA_VOLUME})",
+                    "value": f"{human_size(used)} used, {human_size(avail)} free",
+                    "note": "compare against the du total of top-level dirs to "
+                            "find unaccounted usage",
+                }
+            )
+
+    # APFS local Time Machine snapshots.
+    out = _run(["tmutil", "listlocalsnapshots", DATA_VOLUME])
+    if out is None:
+        snapshot_value = "unknown (tmutil failed or unavailable)"
+        snapshot_note = "run `tmutil listlocalsnapshots /System/Volumes/Data` manually"
+    else:
+        snapshots = [
+            line.strip()
+            for line in out.splitlines()
+            if line.strip() and not line.startswith("Snapshots")
+        ]
+        snapshot_value = f"{len(snapshots)} snapshot(s)" + (f": {', '.join(snapshots[:5])}" if snapshots else "")
+        snapshot_note = ("deleted files stay allocated until the snapshot is gone; "
+                         "remove one with `tmutil deletelocalsnapshots <date>`")
+    findings.append(
+        {
+            "name": "APFS local snapshots",
+            "value": snapshot_value,
+            "note": snapshot_note,
+        }
+    )
+
+    # Purgeable space. macOS does not always surface this field; it frees
+    # purgeable space on demand rather than showing it as df-available.
+    out = _run(["diskutil", "info", DATA_VOLUME])
+    purgeable = None
+    if out:
+        m = re.search(r"Purgeable Space:\s+(.+)", out)
+        if m:
+            purgeable = m.group(1).strip()
+    findings.append(
+        {
+            "name": "purgeable space",
+            "value": purgeable or "not reported by diskutil (macOS may still free purgeable space on demand)",
+            "note": "see System Settings > General > Storage for the macOS-side view of purgeable/cleanable space",
+        }
+    )
+
+    # Spotlight indexing status.
+    out = _run(["mdutil", "-s", DATA_VOLUME])
+    status = out.strip().replace("\n\t", " ") if out else "unknown"
+    findings.append(
+        {
+            "name": "Spotlight index",
+            "value": status,
+            "note": "index size needs sudo: `sudo du -sh "
+                    "/System/Volumes/Data/.Spotlight-V100`; rebuild a bloated/"
+                    "corrupt index with `sudo mdutil -Eai off <volume> && sudo "
+                    "mdutil -Eai on <volume>`",
+        }
+    )
+
+    # Large open-deleted files (a running process keeps the blocks allocated).
+    # The `|| echo` marker is needed because `lsof +L1` exits 1 when there are
+    # no matches — a bare pipeline would mask "no holders" and "lsof failed".
+    out = _run([
+        "bash", "-c",
+        "lsof -K0 +L1 2>/dev/null | awk '$7 > 100000000 {print $1, $2, $7}' "
+        "|| echo __LSOF_FAILED__",
+    ])
+    holders: list[str] = []
+    if out is None or "__LSOF_FAILED__" in out:
+        open_deleted_value = "unknown (lsof failed or timed out)"
+        open_deleted_note = "run `lsof -K0 +L1 2>/dev/null | awk '$7 > 100000000'` manually"
+    else:
+        for line in out.splitlines()[:10]:
+            fields = line.split()
+            if len(fields) == 3:
+                holders.append(f"{fields[0]}(pid {fields[1]}) {human_size(int(fields[2]))}")
+        open_deleted_value = "; ".join(holders) if holders else "none"
+        open_deleted_note = "restart the holding process to release the space"
+    findings.append(
+        {
+            "name": "open deleted files > 100 MB",
+            "value": open_deleted_value,
+            "note": open_deleted_note,
+        }
+    )
+    return findings
+
+
+def _dotdir_owned_by_cli_tool(token: str) -> bool:
+    """True if a command named like the dot-dir is on PATH (e.g. ``whisper``).
+
+    CLI-installed tools have no .app bundle, so the app-name fuzzy match cannot
+    see them; a matching executable name is enough to treat the dot-dir as in
+    use and never flag it as an orphan candidate.
+    """
+    norm = token.lower().replace("-", " ").replace("_", " ").strip()
+    if not norm:
+        return True  # unclassifiable — treat as owned (fail safe)
+    first_word = norm.split()[0]
+    return shutil.which(first_word) is not None
+
+
+def _dotdir_matches_installed_app(token: str) -> bool:
+    """Fuzzy-match a dot-dir name (e.g. ``trae-cn``) against installed apps.
+
+    Normalizes ``-``/``_`` to spaces on both sides so ``trae-cn`` matches the
+    app name ``trae cn``. Returns True when clearly still installed — such a
+    dir must never be flagged as an orphan candidate.
+    """
+    norm = token.lower().replace("-", " ").replace("_", " ").strip()
+    if not norm:
+        return True  # unclassifiable — treat as installed (fail safe)
+    _ids, names = _installed_app_index()
+    for name in names:
+        if not name:
+            continue
+        normalized = name.replace("-", " ").replace("_", " ").strip()
+        if normalized == norm:
+            return True
+        # containment match only when long enough to avoid spurious hits
+        if len(norm) >= 4 and (norm in normalized or normalized in norm):
+            return True
+    return False
+
+
+def _dotdir_recent_mtime(path: str, cutoff: float) -> bool:
+    """True if anything within ``path`` (bounded depth) was modified after cutoff."""
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        depth = dirpath[len(path):].count(os.sep)
+        if depth > DOTDIR_ORPHAN_MAX_MTIME_DEPTH:
+            dirnames[:] = []
+            continue
+        for name in dirnames + filenames:
+            try:
+                if os.lstat(os.path.join(dirpath, name)).st_mtime > cutoff:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+# Dot-directories that are never orphan candidates (system-managed; e.g. the
+# Trash is owned by macOS and handled by the helper's `trash` profile).
+DOTDIR_ORPHAN_EXCLUDES = (".Trash",)
+
+
+def check_dotdir_orphans() -> list[dict]:
+    """Large, stale home dot-directories whose owning app is likely uninstalled.
+
+    The bundle-id orphan scan above cannot see non-bundle-id folders such as
+    ``~/.lingma`` or ``~/.marscode`` (data of uninstalled AI IDEs). A dot-dir
+    becomes a *review item* here when it is big, nothing inside it has been
+    touched for DOTDIR_ORPHAN_STALE_DAYS, and no installed app fuzzy-matches
+    its name. Report-only — confirm the owner is really gone before removing.
+    """
+    cutoff = time.time() - (DOTDIR_ORPHAN_STALE_DAYS * 24 * 60 * 60)
+    findings: list[dict] = []
+    try:
+        entries = sorted(os.listdir(HOME))
+    except OSError:
+        return findings
+    for name in entries:
+        if not name.startswith("."):
+            continue
+        child = os.path.join(HOME, name)
+        if not os.path.isdir(child) or os.path.islink(child):
+            continue
+        if name.lower() in DOTDIR_ORPHAN_EXCLUDES:
+            continue
+        if name.lower() in DEV_CACHE_SEEDS:
+            continue  # tool cache homes are covered by the dev-cache section
+        # Cheap staleness check first: active dot-dirs (e.g. a large tool home
+        # with fresh files) exit before the expensive du walk below.
+        if _dotdir_recent_mtime(child, cutoff):
+            continue  # active within the window — not an orphan
+        size = _du_size_bytes(child)
+        if size < DOTDIR_ORPHAN_MIN_BYTES:
+            continue
+        if _dotdir_matches_installed_app(name[1:]):
+            continue
+        if _dotdir_owned_by_cli_tool(name[1:]):
+            continue
+        findings.append(
+            {
+                "path": os.path.relpath(child, HOME),
+                "bytes": size,
+                "size": human_size(size),
+            }
+        )
+    findings.sort(key=lambda x: x["bytes"], reverse=True)
+    return findings
 
 
 def discover_dev_caches() -> list[str]:
@@ -542,6 +782,8 @@ def run_audit() -> AuditReport:
     report.disabled_orphans = _safe(check_disabled_orphans, [])
     report.orphan_folders = _safe(check_orphan_folders, [])
     report.dev_caches = _safe(check_dev_cache_sizes, [])
+    report.hidden_usage = _safe(check_hidden_usage, [])
+    report.dotdir_orphans = _safe(check_dotdir_orphans, [])
     return report
 
 
@@ -616,6 +858,32 @@ def _print(report: AuditReport) -> None:
             "  tool caches) for per-tool safe commands and the multi-version"
         )
         print("  strategy (keep latest per group; cross-check lockfiles).")
+    else:
+        print("  (none)")
+
+    section("Hidden usage (df vs du reconciliation)")
+    if report.hidden_usage:
+        for item in report.hidden_usage:
+            print(f"  {item['name']}: {item['value']}")
+            print(f"    note: {item['note']}")
+    else:
+        print("  (none)")
+
+    section("Large stale home dot-directories (orphan candidates — review only)")
+    if report.dotdir_orphans:
+        for item in report.dotdir_orphans:
+            print(
+                f"  \033[1;33m? {item['path']}  {item['size']}\033[0m "
+                f"(no installed app or PATH command matches; stale "
+                f"{DOTDIR_ORPHAN_STALE_DAYS}+ days within depth "
+                f"{DOTDIR_ORPHAN_MAX_MTIME_DEPTH + 1} levels)"
+            )
+        print(
+            "  Review items only — confirm the owning app/IDE/CLI tool is "
+            "really gone before removing (check editor extensions and "
+            "`which <name>` first). The staleness scan is depth-bounded, so "
+            "recent activity in a deeper subdirectory is not detected."
+        )
     else:
         print("  (none)")
 

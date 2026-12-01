@@ -307,6 +307,15 @@ def dir_size_no_follow(path: Path) -> int:
     return total
 
 
+# Child-name suffixes owned by the dedicated updater-cache target(s): Squirrel
+# ShipIt staging dirs and app updater caches (e.g. `com.github.Electron.ShipIt`,
+# `com.google.GoogleUpdater`). They must NOT be judged by the generic orphan
+# scan: a bundle-id like `com.github.Electron.ShipIt` fails the installed-app
+# probe even when the owning app IS installed, which would bulk-remove a
+# still-installed app's update staging. The dedicated target age-limits them.
+UPDATER_OWNED_SUFFIXES = (".shipit", "updater")
+
+
 def scan_orphan(root: Path, target: CleanupTarget, cutoff: float, apply: bool, clean_installed_by_age: bool) -> TargetReport:
     """Clean cache/container folders that belong to uninstalled apps.
 
@@ -349,6 +358,12 @@ def scan_orphan(root: Path, target: CleanupTarget, cutoff: float, apply: bool, c
     for child in children:
         if not child.is_dir() or child.name.startswith("."):
             continue
+        if child.name.lower().endswith(UPDATER_OWNED_SUFFIXES):
+            # Updater staging dirs are owned by the dedicated updater-cache
+            # target; skipping here avoids both the false-orphan deletion of a
+            # still-installed app's staging dir and dry-run double counting.
+            report.skipped_kept += 1
+            continue
         if not looks_like_bundle_id(child.name):
             report.skipped_unknown += 1
             continue
@@ -377,6 +392,78 @@ def scan_orphan(root: Path, target: CleanupTarget, cutoff: float, apply: bool, c
             report.errors.extend(sub.errors)
         else:
             report.skipped_kept += 1
+    return report
+
+
+def scan_wipe(root: Path, target: CleanupTarget, apply: bool) -> TargetReport:
+    """Remove every child of ``root`` wholesale — no age threshold.
+
+    Reserved for pure wipe-and-rebuild caches (e.g. ``~/.gradle/caches``,
+    ``~/go/pkg/mod/cache``) under the opt-in ``developer`` profile: the cache
+    store itself is safe to drop because it regenerates on the next build;
+    only the rebuild cost is paid. Never removes ``root`` itself and never
+    follows symlinks.
+    """
+    report = TargetReport(
+        key=target.key,
+        profile=target.profile,
+        root=display_path(root),
+        mode=target.mode,
+        description=target.description,
+        exists=root.exists(),
+    )
+    if not root.exists():
+        return report
+    if is_symlink(root):
+        report.skipped_symlink += 1
+        return report
+    if not root.is_dir():
+        report.errors.append("Target is not a directory")
+        return report
+
+    try:
+        children = list(root.iterdir())
+    except OSError as exc:
+        report.errors.append(f"{display_path(root)}: list failed: {exc}")
+        return report
+
+    for child in children:
+        if is_symlink(child):
+            report.skipped_symlink += 1
+            continue
+        if child.is_dir():
+            size, files = 0, 0
+            for dirpath, _, filenames in os.walk(child, followlinks=False):
+                for filename in filenames:
+                    entry = Path(dirpath) / filename
+                    try:
+                        entry_stat = entry.lstat()
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(entry_stat.st_mode) or not stat.S_ISREG(entry_stat.st_mode):
+                        continue
+                    size += entry_stat.st_size
+                    files += 1
+            report.files_matched += files
+        else:
+            try:
+                size = child.stat().st_size
+            except OSError:
+                continue
+            report.files_matched += 1
+        report.bytes_reclaimable += size
+        report.items_matched += 1
+        if apply:
+            was_dir = child.is_dir()
+            try:
+                if was_dir:
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+                if was_dir:
+                    report.dirs_removed += 1
+            except OSError as exc:
+                report.errors.append(f"{display_path(child)}: delete failed: {exc}")
     return report
 
 

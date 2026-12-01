@@ -38,10 +38,14 @@ python3 ./scripts/storage_cleanup.py --list-targets
 3. On macOS, run the read-only residual audit **before** any cleanup. It finds
    launchd dead references, abnormal jobs, empty-shell plists, helper/daemon
    pairing mismatches, orphan launchd override keys, per-app residual folders
-   whose app is no longer installed, and **developer caches discovered
+   whose app is no longer installed, **developer caches discovered
    structurally with multi-version analysis** (it flags stale versions per
-   group — all-but-latest — as reclamation candidates). The audit never deletes
-   anything and learns the per-tool details from
+   group — all-but-latest — as reclamation candidates), a **hidden-usage
+   reconciliation** section (local APFS snapshots, purgeable space, Spotlight
+   index status, open-deleted files — the sinks that make `df` and `du`
+   disagree), and **large stale home dot-directories** whose owning app is
+   likely uninstalled (review candidates, e.g. leftover AI IDE data). The
+   audit never deletes anything and learns the per-tool details from
    [references/macos-cleanup.md](./references/macos-cleanup.md), not a hardcoded
    tool list.
 
@@ -55,7 +59,8 @@ python3 ./scripts/storage_cleanup.py --list-targets
    need manual confirmation (see the macOS reference for the exact
    `launchctl bootout` / `disable` / `rm` sequence); the developer-cache
    findings are sized and version-grouped so you can keep the latest version per
-   tool and drop the rest.
+   tool and drop the rest; the dot-directory candidates need confirmation that
+   the owning app/IDE (and any editor extension) is really gone.
 
 4. Run the bundled helper in dry-run mode. It scans only known temporary/cache/log locations for files older than the age threshold.
 
@@ -102,6 +107,12 @@ Cache cleanup is **app-aware and safe by construction** — it never does a blan
   touched.
 - **Logs** keep only entries older than 7 days (`--min-age-days 7` default); the
   helper never deletes recent logs or does `rm -rf ~/Library/Logs/*`.
+- **Updater caches** (`~/Library/Caches/*-updater`, `*Updater`, `electron`,
+  `electron-builder`, `*.ShipIt`) — pure download staging that self-heals on
+  the next update check; children older than the age threshold are removed so
+  an in-flight update is never interrupted. The generic orphan scan skips
+  these names and hands ownership to this target, so a still-installed app's
+  staging dir can never be bulk-removed by mistake.
 - Folders whose name can't be matched to an installed app are skipped, not deleted.
 
 ```bash
@@ -116,6 +127,23 @@ Use when the user is a developer or the dry-run shows Xcode, Visual Studio, Grad
 ```bash
 python3 ./scripts/storage_cleanup.py --include-developer --min-age-days 7
 python3 ./scripts/storage_cleanup.py --include-developer --min-age-days 7 --apply
+```
+
+The `developer` profile also includes **wipe-and-rebuild dependency/build
+caches** (`~/.gradle/caches`, `~/go/pkg/mod/cache`, `~/.cargo/registry/cache`,
+`~/.cargo/registry/src`, `~/Library/Caches/go-build`, `~/.cache/go-build`).
+These are removed **wholesale, without an age threshold**, because the cache
+store itself regenerates on the next build — only the re-download/rebuild cost
+is paid. Installed toolchains (`~/.cargo/bin`, `~/.rustup/toolchains`) and
+simulator devices are never touched. Confirm with the user before applying
+this profile: the next build will be noticeably slower.
+
+Reports stay readable on machines with many scan roots: empty roots are
+collapsed into a single count line, and `--quiet` prints only the summary
+totals (JSON output is unaffected and always includes every target row).
+
+```bash
+python3 ./scripts/storage_cleanup.py --min-age-days 7 --quiet
 ```
 
 ### Package Caches

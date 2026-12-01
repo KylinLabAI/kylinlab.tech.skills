@@ -27,6 +27,7 @@ from cleanup_common import (
     scan_orphan,
     scan_nested_dirs,
     scan_appsupport,
+    scan_wipe,
 )
 
 
@@ -81,6 +82,8 @@ def run(args: argparse.Namespace) -> CleanupReport:
                 seen_roots.add(key)
                 if target.mode == "old-children":
                     reports.append(scan_old_children(root, target, effective_cutoff, args.apply))
+                elif target.mode == "wipe":
+                    reports.append(scan_wipe(root, target, args.apply))
                 elif target.mode in ("orphan-caches", "orphan-folders"):
                     clean_by_age = target.mode == "orphan-caches"
                     reports.append(scan_orphan(root, target, effective_cutoff, args.apply, clean_by_age))
@@ -123,7 +126,7 @@ def print_target_list(target_platform: str, profiles: set[str]) -> None:
                 print(f"  - {pattern} (not found or environment variable not set)")
 
 
-def print_report(report: CleanupReport) -> None:
+def print_report(report: CleanupReport, quiet: bool = False) -> None:
     action = "DRY RUN" if report.dry_run else "APPLIED"
     print(f"{action}: platform={report.platform}, min_age_days={report.min_age_days}")
     print(
@@ -131,7 +134,36 @@ def print_report(report: CleanupReport) -> None:
         f"{human_size(report.total_bytes_reclaimable)} across "
         f"{report.total_files_matched} file(s) and {report.total_items_matched} item(s)."
     )
+    if quiet:
+        error_count = sum(len(item.errors) for item in report.targets)
+        if error_count:
+            print(f"{error_count} error(s) occurred. Rerun without --quiet for details.")
+        if report.dry_run:
+            print("No files were deleted. Rerun with --apply after reviewing the targets.")
+        else:
+            print("Deletion attempted for matched files/items. Review errors for skipped paths.")
+        return
+    empty_targets = 0
     for item in report.targets:
+        # Collapse the long tail of scan roots that matched nothing at all —
+        # not even skipped-recent or skipped-symlink entries — into a single
+        # line so the interesting rows are not buried in noise.
+        if (
+            not item.bytes_reclaimable
+            and not item.items_matched
+            and not item.dirs_removed
+            and not item.skipped_recent
+            and not item.skipped_symlink
+            and not item.skipped_kept
+            and not item.skipped_unknown
+            and not item.orphans_removed
+        ):
+            empty_targets += 1
+            for error in item.errors[:8]:
+                print(f"- {item.key} ({item.root}): error: {error}")
+            if len(item.errors) > 8:
+                print(f"- {item.key} ({item.root}): error: ... {len(item.errors) - 8} more")
+            continue
         status = "exists" if item.exists else "missing"
         print(
             f"- {item.key}: {human_size(item.bytes_reclaimable)}, "
@@ -144,6 +176,8 @@ def print_report(report: CleanupReport) -> None:
             print(f"  error: {error}")
         if len(item.errors) > 8:
             print(f"  error: ... {len(item.errors) - 8} more")
+    if empty_targets:
+        print(f"- ({empty_targets} scan root(s) matched nothing.)")
     if report.dry_run:
         print("No files were deleted. Rerun with --apply after reviewing the targets.")
     else:
@@ -168,6 +202,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--log-min-age-days", type=float, default=3.0,
                         help="Age threshold (days) for the logs profile; defaults to 3.")
     parser.add_argument("--apply", action="store_true", help="Delete matched files/items.")
+    parser.add_argument("--quiet", action="store_true",
+                        help="Print only the summary totals, not per-target rows.")
     parser.add_argument("--json", action="store_true", help="Print JSON instead of text.")
     parser.add_argument("--list-targets", action="store_true", help="List active cleanup targets and exit.")
     return parser.parse_args(argv)
@@ -187,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(asdict(report), indent=2, sort_keys=True))
     else:
-        print_report(report)
+        print_report(report, quiet=args.quiet)
     return 0
 
 
